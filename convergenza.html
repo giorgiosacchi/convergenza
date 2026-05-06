@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kaprekar N cifre – Sessione + Excel finale</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 16px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    input, button { font-size: 16px; padding: 8px 10px; }
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
+    pre { background: #f5f5f5; padding: 12px; border-radius: 10px; overflow: auto; }
+    .small { color: #444; font-size: 14px; line-height: 1.35; }
+    .badge { padding: 2px 8px; border-radius: 999px; background: #eee; font-size: 13px; }
+  </style>
+</head>
+<body>
+
+<h2>Routine di Kaprekar – N cifre (salvataggio a sessione su Excel)</h2>
+
+<div class="row">
+  <label for="prove">Quante prove vuoi salvare prima di scaricare?</label>
+  <input id="prove" type="number" min="1" max="5000" value="50" style="width:110px" />
+  <button id="startSession">Avvia sessione</button>
+  <span class="badge" id="sessionStatus">Sessione: non avviata</span>
+</div>
+
+<div class="row">
+  <label for="xlsxFile">Carica convergenzanumeri.xlsx (opzionale):</label>
+  <input id="xlsxFile" type="file" accept=".xlsx" />
+</div>
+
+<hr>
+
+<div class="row">
+  <label for="n">N cifre:</label>
+  <input id="n" type="number" min="2" max="50" value="4" style="width:90px" />
+
+  <label for="start">Numero iniziale:</label>
+  <input id="start" type="text" value="3524" style="width:240px" />
+
+  <button id="rand" disabled>Genera + esegui + salva</button>
+
+  <label for="maxIter">Max iterazioni:</label>
+  <input id="maxIter" type="number" min="1" max="2000" value="100" style="width:110px" />
+
+  <button id="runOne" disabled>Esegui e salva (manuale)</button>
+  <button id="download" disabled>Scarica Excel aggiornato</button>
+  <button id="reset" disabled>Reset sessione</button>
+</div>
+
+<!-- Raffica prove casuali -->
+<div class="row">
+  <label for="autoCount">Prove casuali automatiche:</label>
+  <input id="autoCount" type="number" min="1" max="5000" value="20" style="width:110px" />
+  <button id="runAuto" disabled>Esegui N prove casuali</button>
+  <span class="small">Esegue in sequenza e salva tutto in memoria (OPZIONE B: sempre tutte le prove).</span>
+</div>
+
+<p class="small">
+  Controllo cifre: non puoi inserire più di <b>N</b> cifre (anche incollando: verrà tagliato).
+  Se ne inserisci meno, vengono aggiunti zeri a sinistra.
+  Caso vietato: tutte le cifre uguali (es. 0000, 1111, 2222, …).
+</p>
+
+<pre id="out">1) Imposta quante prove vuoi salvare e premi “Avvia sessione”.
+2) Poi usa “Genera + esegui + salva”, “Esegui e salva (manuale)” oppure “Esegui N prove casuali”.</pre>
+
+<!-- SheetJS (XLSX) -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+<script>
+(() => {
+  const out = document.getElementById("out");
+
+  const inpProve = document.getElementById("prove");
+  const btnStartSession = document.getElementById("startSession");
+  const badgeStatus = document.getElementById("sessionStatus");
+
+  const inpFile = document.getElementById("xlsxFile");
+  const inpN = document.getElementById("n");
+  const inpStart = document.getElementById("start");
+  const inpMaxIter = document.getElementById("maxIter");
+
+  const btnRand = document.getElementById("rand");
+  const btnRunOne = document.getElementById("runOne");
+  const btnDownload = document.getElementById("download");
+  const btnReset = document.getElementById("reset");
+
+  const inpAutoCount = document.getElementById("autoCount");
+  const btnRunAuto = document.getElementById("runAuto");
+
+  const HEADERS = ["Timestamp", "N_cifre", "Numero_iniziale", "Iterazioni", "Risultato_finale", "Tipo_esito", "Periodo_ciclo"];
+  const SHEET_NAME = "Log";
+  const OUTPUT_FILENAME = "convergenzanumeri.xlsx";
+
+  let sessionActive = false;
+  let targetTrials = 0;
+  let savedTrials = 0;
+
+  let wb = null;
+  let ws = null;
+
+  let autoRunning = false;
+
+  // ---------- Kaprekar (BigInt) ----------
+  const padLeftZeros = (s, n) => s.padStart(n, "0");
+
+  function allDigitsEqual(s) {
+    for (let i = 1; i < s.length; i++) if (s[i] !== s[0]) return false;
+    return true;
+  }
+
+  const sortDescStr = s => s.split("").sort((a,b) => b.localeCompare(a)).join("");
+  const sortAscStr  = s => s.split("").sort((a,b) => a.localeCompare(b)).join("");
+
+  function kaprekarStep(sDigits) {
+    const Dstr = sortDescStr(sDigits);
+    const Cstr = sortAscStr(sDigits);
+    const diff = BigInt(Dstr) - BigInt(Cstr);
+    return { Dstr, Cstr, diffStr: diff.toString() };
+  }
+
+  function findIndex(arr, val) {
+    for (let i = 0; i < arr.length; i++) if (arr[i] === val) return i;
+    return -1;
+  }
+
+  // ---------- Random valido ----------
+  function randomDigitsString(N) {
+    let s = "";
+    for (let i = 0; i < N; i++) s += String(Math.floor(Math.random() * 10));
+    return s;
+  }
+  function generateRandomValid(N) {
+    while (true) {
+      const s = randomDigitsString(N);
+      if (!allDigitsEqual(s)) return s;
+    }
+  }
+
+  // ---------- UI: limite N cifre ----------
+  function enforceMaxDigits() {
+    const N = Number(inpN.value);
+    let s = inpStart.value.replace(/\s+/g, "");
+    s = s.replace(/\D+/g, "");
+    if (s.length > N) s = s.slice(0, N);
+    inpStart.value = s;
+  }
+  inpN.addEventListener("input", enforceMaxDigits);
+  inpStart.addEventListener("input", enforceMaxDigits);
+
+  // ---------- Excel helpers ----------
+  function createNewWorkbook() {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([HEADERS]);
+    XLSX.utils.book_append_sheet(wb, ws, SHEET_NAME);
+    return wb;
+  }
+
+  function getOrCreateLogSheet(wb) {
+    let sheet = wb.Sheets[SHEET_NAME];
+    if (!sheet) {
+      sheet = XLSX.utils.aoa_to_sheet([HEADERS]);
+      XLSX.utils.book_append_sheet(wb, sheet, SHEET_NAME);
+      return sheet;
+    }
+    const a1 = sheet["A1"] ? String(sheet["A1"].v) : "";
+    if (a1.trim() !== HEADERS[0]) {
+      XLSX.utils.sheet_add_aoa(sheet, [HEADERS], { origin: "A1" });
+    }
+    return sheet;
+  }
+
+  function appendRowSafe(sheet, rowArray) {
+    const data = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false });
+    const nextRowIndex = data.length; // 0-based
+    XLSX.utils.sheet_add_aoa(sheet, [rowArray], { origin: { r: nextRowIndex, c: 0 } });
+    return nextRowIndex + 1; // 1-based
+  }
+
+  async function loadWorkbookFromFile(file) {
+    const buf = await file.arrayBuffer();
+    return XLSX.read(buf, { type: "array" });
+  }
+
+  function downloadWorkbook(wb, filename) {
+    XLSX.writeFile(wb, filename);
+  }
+
+  function nowTimestamp() {
+    const ts = new Date();
+    return ts.getFullYear() + "-" +
+      String(ts.getMonth()+1).padStart(2,"0") + "-" +
+      String(ts.getDate()).padStart(2,"0") + " " +
+      String(ts.getHours()).padStart(2,"0") + ":" +
+      String(ts.getMinutes()).padStart(2,"0") + ":" +
+      String(ts.getSeconds()).padStart(2,"0");
+  }
+
+  function updateStatus() {
+    if (!sessionActive) badgeStatus.textContent = "Sessione: non avviata";
+    else badgeStatus.textContent = `Sessione: attiva (${savedTrials}/${targetTrials} prove salvate)`;
+  }
+
+  function setButtons() {
+    const canUse = sessionActive && !autoRunning;
+    btnRunOne.disabled = !canUse;
+    btnRand.disabled = !canUse;
+    btnReset.disabled = !canUse;
+    btnRunAuto.disabled = !canUse;
+
+    btnDownload.disabled = !sessionActive || (savedTrials < targetTrials) || autoRunning;
+  }
+
+  // ---------- Core: esegui Kaprekar (ritorna esito) ----------
+  function runKaprekar(startRawDigits, quiet=false) {
+    const N = Number(inpN.value);
+    const maxIter = Math.max(1, Math.min(2000, Number(inpMaxIter.value) || 100));
+
+    if (!Number.isInteger(N) || N < 2 || N > 50) throw new Error("N non valido (2..50).");
+    if (startRawDigits.length > N) throw new Error(`Troppe cifre: ${startRawDigits.length} > N=${N}.`);
+
+    const startPadded = padLeftZeros(startRawDigits, N);
+    if (allDigitsEqual(startPadded)) throw new Error("Caso non ammesso: tutte le cifre uguali.");
+
+    let s = startPadded;
+    const history = [s];
+
+    let tipoEsito = "";
+    let risultatoFinale = "";
+    let iterazioni = 0;
+    let periodoCiclo = 0;
+    let trace = "";
+
+    for (let k = 1; k <= maxIter; k++) {
+      const { Dstr, Cstr, diffStr } = kaprekarStep(s);
+      const next = padLeftZeros(diffStr, N);
+
+      if (!quiet) trace += `${k}) ${Dstr} - ${Cstr} = ${next}\n`;
+
+      if (next === s) {
+        tipoEsito = "punto_fisso";
+        risultatoFinale = next;
+        iterazioni = k;
+        periodoCiclo = 1;
+        break;
+      }
+
+      const idx = findIndex(history, next);
+      if (idx !== -1) {
+        tipoEsito = "ciclo";
+        risultatoFinale = next;
+        iterazioni = k;
+        periodoCiclo = (history.length - idx);
+        break;
+      }
+
+      history.push(next);
+      s = next;
+
+      if (k === maxIter) {
+        tipoEsito = "limite_iterazioni";
+        risultatoFinale = next;
+        iterazioni = k;
+        periodoCiclo = 0;
+      }
+    }
+
+    return { N, startPadded, iterazioni, risultatoFinale, tipoEsito, periodoCiclo, trace };
+  }
+
+  function saveResultToExcel(res) {
+    const row = [
+      nowTimestamp(),
+      res.N,
+      res.startPadded,
+      res.iterazioni,
+      res.risultatoFinale,
+      res.tipoEsito,
+      res.periodoCiclo
+    ];
+    const rowNumber = appendRowSafe(ws, row);
+    savedTrials++;
+    updateStatus();
+    setButtons();
+    return rowNumber;
+  }
+
+  // ---------- Avvio sessione ----------
+  btnStartSession.addEventListener("click", async () => {
+    const t = Number(inpProve.value);
+    if (!Number.isInteger(t) || t < 1 || t > 5000) {
+      out.textContent = "❌ Inserisci un numero di prove tra 1 e 5000.";
+      return;
+    }
+
+    try {
+      if (inpFile.files && inpFile.files[0]) wb = await loadWorkbookFromFile(inpFile.files[0]);
+      else wb = createNewWorkbook();
+
+      ws = getOrCreateLogSheet(wb);
+
+      targetTrials = t;
+      savedTrials = 0;
+      sessionActive = true;
+      autoRunning = false;
+
+      updateStatus();
+      setButtons();
+
+      out.textContent =
+        `✅ Sessione avviata.\n` +
+        `Soglia per abilitare il download: ${targetTrials}\n` +
+        `Nota (OPZIONE B): le raffiche salvano sempre tutte le prove richieste, anche oltre la soglia.\n`;
+
+    } catch (e) {
+      out.textContent = `❌ Errore Excel: ${e.message || e}\n`;
+      sessionActive = false;
+      wb = null; ws = null;
+      updateStatus(); setButtons();
+    }
+  });
+
+  // ---------- 1 prova casuale: genera + esegue + salva ----------
+  btnRand.addEventListener("click", () => {
+    if (!sessionActive || autoRunning) return;
+    const N = Number(inpN.value);
+    if (!Number.isInteger(N) || N < 2 || N > 50) {
+      out.textContent = "❌ N deve essere un intero tra 2 e 50.";
+      return;
+    }
+
+    const s = generateRandomValid(N);
+    inpStart.value = s;
+
+    try {
+      const res = runKaprekar(s, false);
+      out.textContent = `🎲 Numero casuale: ${res.startPadded}\n\n` + res.trace;
+
+      const rowNumber = saveResultToExcel(res);
+      out.textContent += `\n✅ Salvata (riga ${rowNumber}). Progresso: ${savedTrials}/${targetTrials}\n`;
+
+      if (savedTrials >= targetTrials) out.textContent += `\n➡️ Soglia raggiunta: puoi scaricare l’Excel.\n`;
+    } catch (e) {
+      out.textContent = `❌ Errore: ${e.message || e}\n`;
+    }
+  });
+
+  // ---------- Manuale: esegue + salva ----------
+  btnRunOne.addEventListener("click", () => {
+    if (!sessionActive || autoRunning) return;
+    const raw = inpStart.value.trim();
+    if (!/^\d+$/.test(raw)) {
+      out.textContent = "❌ Il numero iniziale deve contenere solo cifre (0-9).";
+      return;
+    }
+
+    try {
+      const res = runKaprekar(raw, false);
+      out.textContent = `Numero iniziale: ${res.startPadded}\n\n` + res.trace;
+
+      const rowNumber = saveResultToExcel(res);
+      out.textContent += `\n✅ Salvata (riga ${rowNumber}). Progresso: ${savedTrials}/${targetTrials}\n`;
+
+      if (savedTrials >= targetTrials) out.textContent += `\n➡️ Soglia raggiunta: puoi scaricare l’Excel.\n`;
+    } catch (e) {
+      out.textContent = `❌ Errore: ${e.message || e}\n`;
+    }
+  });
+
+  // ---------- Raffica (OPZIONE B): esegue SEMPRE Nauto prove ----------
+  btnRunAuto.addEventListener("click", async () => {
+    if (!sessionActive || autoRunning) return;
+
+    const Nauto = Number(inpAutoCount.value);
+    if (!Number.isInteger(Nauto) || Nauto < 1 || Nauto > 5000) {
+      out.textContent = "❌ Inserisci un numero di prove automatiche tra 1 e 5000.";
+      return;
+    }
+
+    const N = Number(inpN.value);
+    if (!Number.isInteger(N) || N < 2 || N > 50) {
+      out.textContent = "❌ N deve essere un intero tra 2 e 50.";
+      return;
+    }
+
+    autoRunning = true;
+    setButtons();
+
+    out.textContent =
+      `🚀 Avvio raffica: ${Nauto} prove casuali (N=${N}).\n` +
+      `Progresso iniziale: ${savedTrials}/${targetTrials}\n\n`;
+
+    let ok = 0;
+    for (let i = 1; i <= Nauto; i++) {
+      const s = generateRandomValid(N);
+      try {
+        const res = runKaprekar(s, true); // quiet: non stampo tutti i passaggi
+        saveResultToExcel(res);
+        ok++;
+
+        if (i % 10 === 0 || i === Nauto) {
+          out.textContent =
+            `🚀 Raffica in corso: ${i}/${Nauto}\n` +
+            `Salvate: ${savedTrials}/${targetTrials}\n` +
+            `Ultimo numero: ${res.startPadded} → finale: ${res.risultatoFinale} (${res.tipoEsito}, iter=${res.iterazioni})\n`;
+          await new Promise(r => setTimeout(r, 0));
+        }
+      } catch (e) {
+        // non dovrebbe accadere (generazione valida)
+      }
+    }
+
+    autoRunning = false;
+    setButtons();
+
+    out.textContent += `\n✅ Raffica terminata. Prove salvate in questa raffica: ${ok}\n`;
+    out.textContent += `Totale sessione: ${savedTrials}/${targetTrials}\n`;
+
+    if (savedTrials >= targetTrials) out.textContent += `\n➡️ Soglia raggiunta: puoi scaricare l’Excel.\n`;
+  });
+
+  // ---------- Scarica Excel ----------
+  btnDownload.addEventListener("click", () => {
+    if (!sessionActive || !wb || autoRunning) return;
+    downloadWorkbook(wb, OUTPUT_FILENAME);
+    out.textContent += `\n📥 Scaricato: ${OUTPUT_FILENAME}\n`;
+  });
+
+  // ---------- Reset ----------
+  btnReset.addEventListener("click", () => {
+    if (autoRunning) return;
+    sessionActive = false;
+    targetTrials = 0;
+    savedTrials = 0;
+    wb = null;
+    ws = null;
+    autoRunning = false;
+    updateStatus();
+    setButtons();
+    out.textContent = "Sessione resettata. Premi “Avvia sessione” per ricominciare.\n";
+  });
+
+  // init
+  updateStatus();
+  setButtons();
+})();
+</script>
+
+</body>
+</html>
